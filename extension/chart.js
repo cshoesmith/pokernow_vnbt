@@ -1,13 +1,12 @@
 // Stack chart: plots every player's chip stack (or winnings: stack minus what
 // they've bought in for) at the start of each hand, read from the game log, in a
-// panel in the bottom-left corner. Rebuys get a gold coin. History is cached per
-// game, so only new log pages are fetched; the table view uses Poker Now's ledger.
+// panel in the bottom-left corner. Rebuys get a gold coin. The log is read a hand
+// at a time (cpLog, log.js), and what's read is cached per game, so only new
+// hands are fetched; the table view uses Poker Now's ledger.
 
 (() => {
-  const PAGE_DELAY_MS = 1200;   // the log endpoint rate-limits quick paging
-  const RETRY_MS = 10000;
   const POLL_MS = 20000;
-  const FETCH_MS = 30000;       // a request that never answers mustn't block every later sync
+  const SAVE_EVERY = 10;        // first read of a long game: save (and draw) every so many hands
 
   // Validated dark categorical palette (fixed order; assigned by first appearance).
   const SERIES = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"];
@@ -18,10 +17,11 @@
   const AXIS_W = 44;    // fixed y-axis column; the plot beside it scrolls
   const HAND_PX = 10;   // minimum horizontal space per hand
 
-  // points: [{ c: created_at, t: ms, s: { playerId: stack } }], oldest first
+  // points: [{ c: createdAt, t: ms, s: { playerId: stack } }], oldest first
   // events: [{ c, id, kind: "in" | "out", amount }] - chips bought in / cashed out, oldest first
   // lastEnd: { c, t } of the latest "-- ending hand" line
-  let data = { newest: null, points: [], events: [], names: {}, lastEnd: null };
+  // hand: the number of the last hand read to its end; newest: c of the newest line read
+  let data = { hand: 0, newest: null, points: [], events: [], names: {}, lastEnd: null };
   let points = [];     // data.points, plus the result of the last hand once it has ended
   let ledger = null;   // playerId -> { inGame, net } from Poker Now's ledger
   let hands = [];      // per point: what each player has bought in for so far, rebuys and cash-outs
@@ -32,28 +32,27 @@
   let mode = "stack";  // or "winnings"
   let expanded = false;   // shown as a large modal instead of in the corner
   // The game on screen (cpGame, content.js), and where its history is cached
-  // (stacks2: v2 added buy-in events; v1 caches are refetched).
+  // (stacks3: from the log_v3 endpoint, whose line times differ; older caches are dropped).
   let gameId = null, cacheKey = null;
   let ready = false;   // its cached history is in: the log can be read on top of it
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   // ---------- Data ----------
 
   const STACK_RE = /#\d+ "(.+?) @ ([\w-]+)" \((\d+(?:\.\d+)?)\)/g;
 
-  // A player keeps their id when they rejoin under a new name. The log is read newest
-  // first, so the first name seen for an id in a sync is their current one.
+  // A player keeps their id when they rejoin under a new name. The log is read oldest
+  // first, so the last name seen for an id in a sync is their current one.
   let syncNames = {};
 
   function parseStacks(log) {
     const s = {};
     for (const m of log.msg.matchAll(STACK_RE)) {
       s[m[2]] = Number(m[3]);
-      syncNames[m[2]] ??= m[1];
+      syncNames[m[2]] = m[1];
     }
-    return { c: Number(log.created_at), t: Date.parse(log.at), s };
+    return { c: log.c, t: log.t, s };
   }
 
   // Buy-ins are the admin approving a seat with a stack, or changing a seated
@@ -70,9 +69,9 @@
     for (const [re, read] of EVENTS) {
       const m = log.msg.match(re);
       if (!m) continue;
-      syncNames[m[2]] ??= m[1];
+      syncNames[m[2]] = m[1];
       const [kind, amount] = read(m);
-      return { c: Number(log.created_at), id: m[2], kind, amount };
+      return { c: log.c, id: m[2], kind, amount };
     }
     return null;
   }
@@ -91,56 +90,44 @@
     }
   }
 
-  async function fetchPage(game, before) {
-    for (;;) {
-      const res = await fetch(`/games/${game}/log?before_at=${before ?? ""}&after_at=&mm=false&v=2`, { signal: AbortSignal.timeout(FETCH_MS) });
-      const text = await res.text();
-      if (text.startsWith("{")) return JSON.parse(text).logs || [];
-      if (game !== gameId) return [];   // moved to another game: give up on this one
-      await sleep(RETRY_MS);   // "Too many requests" - back off and retry
-    }
-  }
-
-  // Walk the log from newest backwards until we reach what we already have.
-  // If the tab moves to another game meanwhile, what was read is dropped and the
-  // new game is read instead.
+  // Read on from the last hand read to its end, a hand at a time, up to the one
+  // still going (read again next time, skipping the lines already read). If the
+  // tab moves to another game meanwhile, the new game is read instead.
   async function sync() {
     const game = gameId;
     if (syncing || !game || !ready) return;
     syncing = true;
     syncNames = {};
     try {
-      const fresh = [], freshEvents = [];
-      let before = null;
-      let newest = null;
-      for (;;) {
-        const logs = await fetchPage(game, before);
+      let fresh = [], freshEvents = [], newest = data.newest, lastEnd = data.lastEnd, hand = data.hand || 0, unsaved = 0;
+      // Add what's been read to the cache, and draw it.
+      const save = () => {
+        if (newest === data.newest) return;
+        Object.assign(data, { newest, lastEnd, hand });
+        data.points = data.points.concat(fresh);
+        data.events = data.events.concat(freshEvents);
+        Object.assign(data.names, syncNames);
+        fresh = []; freshEvents = []; unsaved = 0;
+        chrome.storage.local.set({ [cacheKey]: data });
+        return true;
+      };
+      for (let n = hand + 1; ; n++) {
+        const lines = await cpLog.hand(game, n);
         if (game !== gameId) return;
-        if (!logs.length) break;
-        if (newest === null) newest = Number(logs[0].created_at);
-        let reachedKnown = false;
-        for (const log of logs) {
-          if (data.newest !== null && Number(log.created_at) <= data.newest) { reachedKnown = true; break; }
+        if (!lines.length) break;   // not started yet
+        for (const log of lines) {
+          if (newest !== null && log.c <= newest) continue;   // read last time, while the hand was going
+          newest = log.c;
           if (log.msg.startsWith("Player stacks:")) fresh.push(parseStacks(log));
-          else if (log.msg.startsWith("-- ending hand") && !(data.lastEnd?.c >= Number(log.created_at))) {
-            data.lastEnd = { c: Number(log.created_at), t: Date.parse(log.at) };   // newest first, so this is the latest
-          }
+          else if (log.msg.startsWith("-- ending hand")) lastEnd = { c: log.c, t: log.t };
           else { const e = parseEvent(log); if (e) freshEvents.push(e); }
         }
-        const next = logs[logs.length - 1].created_at;
-        if (reachedKnown || next === before) break;
-        before = next;
-        if (!loaded) setStatus(`Loading hand history… ${fresh.length} hands`);
-        await sleep(PAGE_DELAY_MS);
+        if (!lines.some((l) => l.msg.startsWith("-- ending hand"))) break;   // still going
+        hand = n;
+        if (++unsaved >= SAVE_EVERY && save() && !loaded) { loaded = true; render(); }
+        if (!loaded) setStatus(`Loading hand history… ${data.points.length + fresh.length} hands`);
       }
-      const sawNew = newest !== null && (data.newest === null || newest > data.newest);
-      if (sawNew) data.newest = newest;
-      if (sawNew) {
-        data.points = data.points.concat(fresh.reverse());
-        data.events = data.events.concat(freshEvents.reverse());
-        Object.assign(data.names, syncNames);
-        chrome.storage.local.set({ [cacheKey]: data });
-      }
+      const sawNew = save();
       if (sawNew || !ledger) await fetchLedger(game);
       if (game !== gameId) return;
       loaded = true;
@@ -662,13 +649,13 @@
     if (game !== gameId || !enabled) return;   // moved on, or switched off, meanwhile
     const cached = stored[key];
     // Caches from before buy-ins (events) or the last hand's end (lastEnd) were tracked are rebuilt.
-    if (cached && Array.isArray(cached.points) && Array.isArray(cached.events) && "lastEnd" in cached) {
+    if (cached && Array.isArray(cached.points) && Array.isArray(cached.events) && "hand" in cached) {
       data = cached;
       loaded = cached.points.length > 0;
     }
     ready = true;
     setMode(stored.chartMode === "winnings" ? "winnings" : "stack");
-    chrome.storage.local.remove(`stacks:${game}`);   // v1 cache, no buy-ins
+    chrome.storage.local.remove([`stacks:${game}`, `stacks2:${game}`]);   // from the old log endpoint
     setExpanded(false);   // sets the button's icon and places the panel
     if (loaded) render(); else setStatus("Loading hand history…");
     sync();
@@ -687,8 +674,8 @@
   // The tab moved to another game, or off one (cpGame, content.js): start that game's chart afresh.
   function switchGame(id) {
     gameId = id;
-    cacheKey = id && `stacks2:${id}`;
-    data = { newest: null, points: [], events: [], names: {}, lastEnd: null };
+    cacheKey = id && `stacks3:${id}`;
+    data = { hand: 0, newest: null, points: [], events: [], names: {}, lastEnd: null };
     points = []; ledger = null; hands = []; geo = null;
     loaded = false; ready = false; following = true;
     for (const el of [plot, yAxis, $(".cp-legend"), $(".cp-table")]) el.replaceChildren();

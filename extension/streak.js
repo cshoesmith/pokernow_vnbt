@@ -1,17 +1,15 @@
 // Win streak flames: a player who wins hands in a row gets a burning border round
 // their name sign - small flames after one win, bigger after two, biggest from
 // three on. A hand they're dealt into and don't win (folding included) puts it out.
-// Streaks come from the game log: "Player stacks:" lists exactly who was dealt
-// in, and "collected ... from pot" who won (both players, on a split pot).
+// Streaks come from the game log (cpLog, log.js): "Player stacks:" lists exactly
+// who was dealt in, and "collected ... from pot" who won (both players, on a split pot).
 
 (() => {
   const TICK_MS = 1000;
   const AFTER_WIN_MS = 2000;   // the pot is logged as it's awarded; give the log a moment
   const POLL_MS = 60000;       // in case a hand ended while the tab was in the background
-  const RETRY_MS = 10000;      // rate limited, or the hand isn't in the log yet
-  const PAGE_DELAY_MS = 1200;  // the log endpoint rate-limits quick paging
-  const FETCH_MS = 30000;
-  const MAX_PAGES = 8;         // 50 lines a page; a hand is 20-40
+  const RETRY_MS = 10000;      // the log couldn't be read, or the hand isn't in it yet
+  const MAX_HANDS = 20;        // more hands than this since the last read: start over from the last few
   const SEED_HANDS = 10;       // first read: enough hands for everyone's current streak
   const BLAST_FROM = 5;        // wins in a row from which each win sets off the nuclear blast
   const BLAST_FRESH_MS = 60000;   // only for a hand that's just ended, not one caught up on later
@@ -35,27 +33,17 @@
 
   let streaks = {};     // playerId -> hands won in a row
   let names = {};       // playerId -> current name
-  let lastEnd = null;   // created_at of the latest hand counted
+  let lastEnd = null;   // c of the latest hand end counted (cpLog's line order)
+  let lastHand = 0;     // its hand number
   let gameId = null;    // the game on screen (cpGame, content.js); the streaks are its
   let enabled = false, busy = false, again = false, wonBefore = false;
   let tickTimer = null, pollTimer = null, updateTimer = null;
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // ---------- Reading the log ----------
 
   const STACK_RE = /#\d+ "(.+?) @ ([\w-]+)" \(/g;
   const COLLECTED_RE = /^"(.+?) @ ([\w-]+)" collected /;
-
-  async function fetchPage(game, before) {
-    for (;;) {
-      const res = await fetch(`/games/${game}/log?before_at=${before}&after_at=&mm=false&v=2`, { signal: AbortSignal.timeout(FETCH_MS) });
-      const text = await res.text();
-      if (text.startsWith("{")) return JSON.parse(text).logs || [];
-      if (game !== gameId) return [];   // moved to another game: give up on this one
-      await sleep(RETRY_MS);   // "Too many requests" - back off and retry
-    }
-  }
 
   // Count the hands that ended after the last one counted, oldest first.
   // Returns whether there were any. Anyone it takes to BLAST_FROM or more wins
@@ -70,13 +58,14 @@
         for (const m of msg.matchAll(STACK_RE)) { hand.players.push(m[2]); names[m[2]] = m[1]; }
       }
       else if (msg.startsWith("-- ending hand")) {
-        const c = Number(log.created_at);
+        const c = log.c;
         if (lastEnd === null || c > lastEnd) {
           for (const id of hand.players) {
             streaks[id] = hand.winners.has(id) ? (streaks[id] || 0) + 1 : 0;
-            if (streaks[id] >= BLAST_FROM) blasts.push({ id, wins: streaks[id], at: Date.parse(log.at) });
+            if (streaks[id] >= BLAST_FROM) blasts.push({ id, wins: streaks[id], at: log.t });
           }
           lastEnd = c;
+          lastHand = Number(msg.match(/#(\d+)/)?.[1]) || lastHand;
           counted = true;
         }
         hand = null;
@@ -89,9 +78,9 @@
     return counted;
   }
 
-  // Read back from the newest line to the last hand counted (the first time,
-  // far enough for a few hands), then count what's new. Just after a win
-  // (expectNew), try again shortly if the hand hasn't reached the log yet.
+  // Read the hands since the last one counted, up to the latest (the first time,
+  // or after a long gap, just the last few), then count what's new. Just after a
+  // win (expectNew), try again shortly if the hand hasn't reached the log yet.
   async function update(expectNew = false) {
     const game = gameId;
     if (!enabled || !game) return;
@@ -99,25 +88,16 @@
     busy = true;
     let retry = false;
     try {
+      const latest = await cpLog.latest(game);
+      if (game !== gameId) return;   // moved to another game meanwhile: drop what this read
+      if (lastEnd === null || latest - lastHand > MAX_HANDS) { streaks = {}; lastEnd = null; lastHand = Math.max(0, latest - SEED_HANDS); }
       const logs = [];
-      let before = "", reached = false;
-      for (let page = 0; page < MAX_PAGES; page++) {
-        const batch = await fetchPage(game, before);
-        if (game !== gameId) return;   // moved to another game meanwhile: drop what this read
-        if (!batch.length) { reached = true; break; }   // the start of the game
-        logs.push(...batch);
-        const oldest = batch[batch.length - 1].created_at;
-        const enough = lastEnd !== null
-          ? Number(oldest) <= lastEnd
-          : logs.filter((l) => l.msg.startsWith("-- ending hand")).length > SEED_HANDS;
-        if (enough || oldest === before) { reached = true; break; }
-        before = oldest;
-        await sleep(PAGE_DELAY_MS);
+      for (let n = lastHand + 1; n <= latest; n++) {
+        logs.push(...await cpLog.hand(game, n));
+        if (game !== gameId) return;
       }
-      // Too many hands since the last read to bridge: start over from what's here.
-      if (!reached) { streaks = {}; lastEnd = null; }
       const seeding = lastEnd === null, blasts = [];
-      retry = !count(logs.reverse(), blasts) && expectNew;
+      retry = !count(logs, blasts) && expectNew;
       render();
       // A first read is history: no blast for a streak that's already happened.
       if (!seeding) for (const { id, wins, at } of blasts) if (Date.now() - at < BLAST_FRESH_MS) blast(id, wins);
@@ -446,7 +426,7 @@
   // A new game on screen (or none): its streaks start from its own log.
   cpGame.watch((id) => {
     gameId = id;
-    streaks = {}; names = {}; lastEnd = null; wonBefore = false;
+    streaks = {}; names = {}; lastEnd = null; lastHand = 0; wonBefore = false;
     clearTimeout(updateTimer);
     render();   // puts out the last game's flames
     if (enabled && id) update();
